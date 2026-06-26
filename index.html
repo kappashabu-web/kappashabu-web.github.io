@@ -1,0 +1,442 @@
+import { useState, useEffect } from "react";
+
+const OPEN_HOUR = 12;
+const LAST_ORDER = 20.5;
+const SLOT_DURATION = 120;
+const TABLES = Array.from({ length: 10 }, (_, i) => `F${i + 1}`);
+
+const generateSlots = () => {
+  const slots = [];
+  for (let h = OPEN_HOUR; h <= Math.floor(LAST_ORDER); h++) {
+    for (let m = 0; m < 60; m += 30) {
+      const totalMin = h * 60 + m;
+      if (totalMin / 60 > LAST_ORDER + 0.01) break;
+      slots.push(totalMin);
+    }
+  }
+  return slots;
+};
+
+const ALL_SLOTS = generateSlots();
+
+const fmtTime = (totalMin) => {
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+};
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+const isTableSlotBooked = (bookings, table, date, startMin) => {
+  const endMin = startMin + SLOT_DURATION;
+  return bookings.some(
+    (b) =>
+      b.tables.includes(table) &&
+      b.date === date &&
+      b.startMin < endMin &&
+      startMin < b.startMin + SLOT_DURATION
+  );
+};
+
+// Find consecutive free tables for given count at a slot
+const findConsecutiveTables = (bookings, date, startMin, count) => {
+  for (let i = 0; i <= TABLES.length - count; i++) {
+    const group = TABLES.slice(i, i + count);
+    const allFree = group.every((t) => !isTableSlotBooked(bookings, t, date, startMin));
+    if (allFree) return group;
+  }
+  return null;
+};
+
+// For grid: get booked info for a single table/slot
+const getBookingAt = (bookings, table, date, slot) =>
+  bookings.find(
+    (b) =>
+      b.tables.includes(table) &&
+      b.date === date &&
+      b.startMin <= slot &&
+      slot < b.startMin + SLOT_DURATION
+  );
+
+const isValidPhone = (phone) => { const c = phone.replace(/-/g, ""); return c === "0" || /^[0-9]{9,10}$/.test(c); };
+
+export default function App() {
+  const [bookings, setBookings] = useState([]);
+  const [selectedDate, setSelectedDate] = useState(today());
+  const [viewMode, setViewMode] = useState("grid");
+  const [filterTable, setFilterTable] = useState("all");
+
+  // Booking flow state
+  const [step, setStep] = useState("grid"); // grid | pick | confirm | success
+  const [guestCount, setGuestCount] = useState(1);
+  const [selectedSlot, setSelectedSlot] = useState(null);
+  const [assignedTables, setAssignedTables] = useState([]);
+  const [guestName, setGuestName] = useState("");
+  const [guestPhone, setGuestPhone] = useState("");
+  const [phoneError, setPhoneError] = useState("");
+  const [noAvail, setNoAvail] = useState(false);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("reservations_v3");
+    if (saved) setBookings(JSON.parse(saved));
+  }, []);
+
+  const save = (next) => {
+    setBookings(next);
+    localStorage.setItem("reservations_v3", JSON.stringify(next));
+  };
+
+  // When user clicks a slot in grid (single table, count=1 implied from top selector)
+  const handleCellClick = (table, slot) => {
+    if (isTableSlotBooked(bookings, table, selectedDate, slot)) return;
+    if (guestCount === 1) {
+      setSelectedSlot(slot);
+      setAssignedTables([table]);
+      setStep("confirm");
+    } else {
+      // find consecutive starting from this table's index if possible, else auto-find
+      const idx = TABLES.indexOf(table);
+      const group = TABLES.slice(idx, idx + guestCount);
+      const valid = group.length === guestCount && group.every((t) => !isTableSlotBooked(bookings, t, selectedDate, slot));
+      if (valid) {
+        setSelectedSlot(slot);
+        setAssignedTables(group);
+        setStep("confirm");
+      } else {
+        const found = findConsecutiveTables(bookings, selectedDate, slot, guestCount);
+        if (found) {
+          setSelectedSlot(slot);
+          setAssignedTables(found);
+          setStep("confirm");
+        } else {
+          setNoAvail(true);
+          setTimeout(() => setNoAvail(false), 3000);
+        }
+      }
+    }
+  };
+
+  // When user picks a slot from the "pick slot" screen
+  const handleSlotPick = (slot) => {
+    const found = findConsecutiveTables(bookings, selectedDate, slot, guestCount);
+    if (!found) return;
+    setSelectedSlot(slot);
+    setAssignedTables(found);
+    setStep("confirm");
+  };
+
+  const handleConfirm = () => {
+    if (!guestName.trim()) return;
+    if (!isValidPhone(guestPhone)) { setPhoneError("กรุณากรอกเบอร์โทร 9-10 หลัก หรือใส่ 0 หากไม่มีเบอร์"); return; }
+    const newBooking = {
+      id: Date.now(),
+      tables: assignedTables,
+      date: selectedDate,
+      startMin: selectedSlot,
+      endMin: selectedSlot + SLOT_DURATION,
+      name: guestName.trim(),
+      phone: guestPhone.trim(),
+      guests: guestCount,
+    };
+    save([...bookings, newBooking]);
+    setStep("success");
+  };
+
+  const handleCancel = (id) => save(bookings.filter((b) => b.id !== id));
+
+  const resetForm = () => {
+    setSelectedSlot(null);
+    setAssignedTables([]);
+    setGuestName("");
+    setGuestPhone("");
+    setPhoneError("");
+    setNoAvail(false);
+    setStep("grid");
+  };
+
+  const dayBookings = bookings
+    .filter((b) => b.date === selectedDate)
+    .filter((b) => filterTable === "all" || b.tables.includes(filterTable))
+    .sort((a, b) => a.startMin - b.startMin);
+
+  // Available slots for pick screen
+  const availableSlots = ALL_SLOTS.filter(
+    (slot) => findConsecutiveTables(bookings, selectedDate, slot, guestCount) !== null
+  );
+
+  // ── Styles ────────────────────────────────────────────────────────────
+  const s = {
+    app: { fontFamily: "'Inter',system-ui,sans-serif", minHeight: "100vh", background: "#0f0f1a", color: "#e8e8f0" },
+    header: { background: "linear-gradient(135deg,#1a1a2e,#16213e)", borderBottom: "1px solid #e9456030", padding: "20px 24px", display: "flex", alignItems: "center", gap: 16 },
+    logo: { width: 40, height: 40, borderRadius: 10, background: "#e94560", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20, flexShrink: 0 },
+    title: { margin: 0, fontSize: 20, fontWeight: 700, color: "#fff", letterSpacing: "-0.3px" },
+    subtitle: { margin: "2px 0 0", fontSize: 12, color: "#8888aa" },
+    body: { padding: "24px", maxWidth: 1100, margin: "0 auto" },
+    controls: { display: "flex", gap: 12, marginBottom: 24, flexWrap: "wrap", alignItems: "center" },
+    dateInput: { background: "#1a1a2e", border: "1px solid #333360", borderRadius: 8, color: "#e8e8f0", padding: "8px 12px", fontSize: 14, outline: "none" },
+    tabBtn: (active) => ({ padding: "8px 16px", borderRadius: 8, border: active ? "1px solid #e94560" : "1px solid #333360", background: active ? "#e9456018" : "#1a1a2e", color: active ? "#e94560" : "#8888aa", cursor: "pointer", fontSize: 13, fontWeight: 500 }),
+    legend: { marginLeft: "auto", display: "flex", gap: 16, alignItems: "center", fontSize: 12, color: "#8888aa" },
+    dot: (color) => ({ width: 10, height: 10, borderRadius: 3, background: color, display: "inline-block", marginRight: 5 }),
+    gridWrap: { overflowX: "auto", borderRadius: 12, border: "1px solid #333360" },
+    tbl: { borderCollapse: "collapse", width: "100%", minWidth: 700 },
+    th: { background: "#16213e", padding: "10px 14px", fontSize: 12, fontWeight: 600, color: "#8888aa", textAlign: "center", borderBottom: "1px solid #333360", whiteSpace: "nowrap" },
+    td: { borderBottom: "1px solid #1e1e38", borderRight: "1px solid #1e1e38" },
+    tableLabel: { background: "#16213e", padding: "10px 14px", fontSize: 13, fontWeight: 700, color: "#e8e8f0", textAlign: "center", whiteSpace: "nowrap" },
+    cell: (booked, highlight) => ({
+      display: "block", width: "100%", height: 36, border: "none",
+      cursor: booked ? "not-allowed" : "pointer",
+      background: highlight ? "#e9456030" : booked ? "#fce4ec18" : "#0f0f1a",
+      outline: highlight ? "2px solid #e94560" : "none",
+      position: "relative", transition: "background 0.12s"
+    }),
+    panel: { background: "#1a1a2e", border: "1px solid #333360", borderRadius: 14, padding: 24, maxWidth: 460, margin: "0 auto" },
+    panelTitle: { fontSize: 18, fontWeight: 700, marginBottom: 20, color: "#fff" },
+    infoRow: { display: "flex", justifyContent: "space-between", padding: "10px 0", borderBottom: "1px solid #22223a", fontSize: 14 },
+    lbl: { color: "#8888aa" },
+    val: { fontWeight: 600, color: "#e8e8f0" },
+    inputGroup: { marginTop: 16 },
+    inputLabel: { fontSize: 12, color: "#8888aa", display: "block", marginBottom: 4 },
+    input: { width: "100%", background: "#0f0f1a", border: "1px solid #333360", borderRadius: 8, color: "#e8e8f0", padding: "10px 12px", fontSize: 14, outline: "none", boxSizing: "border-box" },
+    inputErr: { width: "100%", background: "#0f0f1a", border: "1px solid #e94560", borderRadius: 8, color: "#e8e8f0", padding: "10px 12px", fontSize: 14, outline: "none", boxSizing: "border-box" },
+    errMsg: { fontSize: 11, color: "#e94560", marginTop: 4 },
+    btnRow: { display: "flex", gap: 10, marginTop: 20 },
+    btnP: { flex: 1, padding: 11, borderRadius: 8, border: "none", background: "#e94560", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer" },
+    btnS: { flex: 1, padding: 11, borderRadius: 8, border: "1px solid #333360", background: "transparent", color: "#8888aa", fontWeight: 600, fontSize: 14, cursor: "pointer" },
+    successIcon: { width: 56, height: 56, borderRadius: "50%", background: "#e9456020", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 28, margin: "0 auto 16px" },
+    card: { background: "#1a1a2e", border: "1px solid #333360", borderRadius: 10, padding: "14px 18px", marginBottom: 10, display: "flex", alignItems: "center", gap: 14 },
+    tableTag: { background: "#e9456020", border: "1px solid #e9456050", color: "#e94560", borderRadius: 6, padding: "4px 10px", fontSize: 13, fontWeight: 700, minWidth: 42, textAlign: "center" },
+    cancelBtn: { marginLeft: "auto", background: "transparent", border: "1px solid #333360", borderRadius: 6, color: "#8888aa", padding: "5px 12px", fontSize: 12, cursor: "pointer" },
+    guestSelector: { display: "flex", alignItems: "center", gap: 8, background: "#1a1a2e", border: "1px solid #333360", borderRadius: 8, padding: "4px 8px" },
+    counterBtn: { width: 28, height: 28, borderRadius: 6, border: "none", background: "#e94560", color: "#fff", fontSize: 16, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700 },
+    counterVal: { minWidth: 24, textAlign: "center", fontSize: 15, fontWeight: 700 },
+    slotGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(130px,1fr))", gap: 10, marginTop: 8 },
+    slotBtn: (avail) => ({ padding: "14px 8px", borderRadius: 10, border: avail ? "1px solid #e9456060" : "1px solid #222238", background: avail ? "#e9456012" : "#16213e", color: avail ? "#e8e8f0" : "#444466", cursor: avail ? "pointer" : "not-allowed", fontSize: 13, fontWeight: 600, textAlign: "center" }),
+    noAvailBanner: { background: "#b71c1c22", border: "1px solid #b71c1c55", borderRadius: 8, padding: "10px 16px", fontSize: 13, color: "#ef9a9a", marginBottom: 12, textAlign: "center" },
+    tableChip: { display: "inline-block", background: "#e9456020", border: "1px solid #e9456050", color: "#e94560", borderRadius: 6, padding: "3px 10px", fontSize: 13, fontWeight: 700, margin: "2px 3px" },
+  };
+
+  return (
+    <div style={s.app}>
+      <div style={s.header}>
+        <div style={s.logo}>🍽</div>
+        <div>
+          <p style={s.title}>ระบบจองโต๊ะ</p>
+          <p style={s.subtitle}>เปิด 12:00 – 22:00 · Last order 21:30 · จำกัด 2 ชั่วโมง · 1 คน/โต๊ะ</p>
+        </div>
+      </div>
+
+      <div style={s.body}>
+
+        {/* ── GRID / LIST ── */}
+        {step === "grid" && (
+          <>
+            <div style={s.controls}>
+              <input type="date" value={selectedDate} min={today()} onChange={(e) => setSelectedDate(e.target.value)} style={s.dateInput} />
+
+              {/* Guest counter */}
+              <div style={s.guestSelector}>
+                <button style={s.counterBtn} onClick={() => setGuestCount(Math.max(1, guestCount - 1))}>−</button>
+                <span style={s.counterVal}>{guestCount}</span>
+                <button style={s.counterBtn} onClick={() => setGuestCount(Math.min(10, guestCount + 1))}>+</button>
+                <span style={{ fontSize: 12, color: "#8888aa", marginLeft: 4 }}>คน</span>
+              </div>
+
+              <button style={s.tabBtn(viewMode === "grid")} onClick={() => setViewMode("grid")}>📊 ตารางที่นั่ง</button>
+              <button style={s.tabBtn(viewMode === "list")} onClick={() => setViewMode("list")}>📋 รายการจอง</button>
+              {viewMode === "list" && (
+                <select value={filterTable} onChange={(e) => setFilterTable(e.target.value)} style={{ ...s.dateInput, cursor: "pointer" }}>
+                  <option value="all">ทุกโต๊ะ</option>
+                  {TABLES.map((t) => <option key={t} value={t}>{t}</option>)}
+                </select>
+              )}
+
+              {/* Quick book button for multi */}
+              {guestCount > 1 && viewMode === "grid" && (
+                <button style={{ ...s.tabBtn(false), background: "#e94560", color: "#fff", border: "none" }} onClick={() => setStep("pick")}>
+                  🔍 เลือกเวลา {guestCount} คน
+                </button>
+              )}
+
+              <div style={s.legend}>
+                <span><span style={s.dot("#2e7d32")} />ว่าง</span>
+                <span><span style={s.dot("#b71c1c")} />จองแล้ว</span>
+                {guestCount > 1 && <span><span style={s.dot("#e94560")} />กลุ่มนี้</span>}
+              </div>
+            </div>
+
+            {noAvail && (
+              <div style={s.noAvailBanner}>
+                ❌ ไม่มีโต๊ะติดกัน {guestCount} ที่ว่างในช่วงเวลานี้ กรุณาเลือกเวลาอื่น
+              </div>
+            )}
+
+            {viewMode === "grid" && (
+              <div style={s.gridWrap}>
+                <table style={s.tbl}>
+                  <thead>
+                    <tr>
+                      <th style={s.th}>โต๊ะ</th>
+                      {ALL_SLOTS.map((sl) => (
+                        <th key={sl} style={s.th}>
+                          {fmtTime(sl)}<br />
+                          <span style={{ fontWeight: 400, color: "#555578" }}>–{fmtTime(sl + 120)}</span>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {TABLES.map((table) => (
+                      <tr key={table}>
+                        <td style={{ ...s.td, background: "#16213e" }}>
+                          <div style={s.tableLabel}>{table}</div>
+                        </td>
+                        {ALL_SLOTS.map((slot) => {
+                          const booked = isTableSlotBooked(bookings, table, selectedDate, slot);
+                          const booking = getBookingAt(bookings, table, selectedDate, slot);
+                          // highlight if this table would be in an auto-assigned group
+                          const couldBeInGroup = !booked && guestCount > 1 && (() => {
+                            const idx = TABLES.indexOf(table);
+                            for (let start = Math.max(0, idx - guestCount + 1); start <= Math.min(TABLES.length - guestCount, idx); start++) {
+                              const group = TABLES.slice(start, start + guestCount);
+                              if (group.every((t) => !isTableSlotBooked(bookings, t, selectedDate, slot))) return true;
+                            }
+                            return false;
+                          })();
+                          return (
+                            <td key={slot} style={s.td} title={booking ? `${booking.name} · ${booking.phone} · ${booking.guests} คน` : "ว่าง"}>
+                              <button style={s.cell(booked, couldBeInGroup && false)} onClick={() => handleCellClick(table, slot)} disabled={booked}>
+                                {booked ? (
+                                  <span style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: "#b71c1c", fontWeight: 700 }}>
+                                    {booking?.name?.slice(0, 5) || "●"}
+                                  </span>
+                                ) : (
+                                  <span style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, color: "#2e7d3250" }}>+</span>
+                                )}
+                              </button>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {viewMode === "list" && (
+              <div>
+                {dayBookings.length === 0 ? (
+                  <div style={{ textAlign: "center", padding: 48, color: "#555578", fontSize: 14 }}>ยังไม่มีการจองในวันที่เลือก</div>
+                ) : (
+                  dayBookings.map((b) => (
+                    <div key={b.id} style={s.card}>
+                      <div>
+                        {b.tables.map((t) => <span key={t} style={s.tableTag}>{t}</span>)}
+                      </div>
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 14 }}>{b.name} · {b.guests} คน</div>
+                        <div style={{ fontSize: 12, color: "#8888aa", marginTop: 2 }}>
+                          {fmtTime(b.startMin)} – {fmtTime(b.endMin)} · 📞 {b.phone}
+                        </div>
+                      </div>
+                      <button style={s.cancelBtn} onClick={() => handleCancel(b.id)}>ยกเลิก</button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            <p style={{ fontSize: 12, color: "#555578", marginTop: 16, textAlign: "center" }}>
+              {guestCount > 1
+                ? `กด "เลือกเวลา ${guestCount} คน" เพื่อให้ระบบจัดโต๊ะติดกันให้อัตโนมัติ`
+                : "คลิกช่องสีเขียวเพื่อจองโต๊ะ · hover เพื่อดูชื่อและเบอร์โทร"}
+            </p>
+          </>
+        )}
+
+        {/* ── PICK SLOT (multi-guest) ── */}
+        {step === "pick" && (
+          <div style={s.panel}>
+            <p style={s.panelTitle}>เลือกเวลาสำหรับ {guestCount} คน</p>
+            <p style={{ fontSize: 13, color: "#8888aa", marginBottom: 16 }}>
+              ระบบจะจัดโต๊ะติดกัน {guestCount} โต๊ะให้อัตโนมัติ · วันที่ {selectedDate}
+            </p>
+            {availableSlots.length === 0 ? (
+              <div style={{ textAlign: "center", padding: 32, color: "#555578", fontSize: 14 }}>
+                ไม่มีช่วงเวลาที่มีโต๊ะติดกัน {guestCount} ที่ว่าง
+              </div>
+            ) : (
+              <div style={s.slotGrid}>
+                {ALL_SLOTS.map((slot) => {
+                  const found = findConsecutiveTables(bookings, selectedDate, slot, guestCount);
+                  return (
+                    <button key={slot} style={s.slotBtn(!!found)} onClick={() => found && handleSlotPick(slot)} disabled={!found}>
+                      <div style={{ fontSize: 15 }}>{fmtTime(slot)}</div>
+                      <div style={{ fontSize: 11, color: found ? "#8888aa" : "#333350", marginTop: 2 }}>–{fmtTime(slot + 120)}</div>
+                      {found && <div style={{ fontSize: 11, color: "#e94560", marginTop: 4 }}>{found.join(", ")}</div>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div style={s.btnRow}>
+              <button style={s.btnS} onClick={resetForm}>← ย้อนกลับ</button>
+            </div>
+          </div>
+        )}
+
+        {/* ── CONFIRM ── */}
+        {step === "confirm" && (
+          <div style={s.panel}>
+            <p style={s.panelTitle}>ยืนยันการจอง</p>
+            <div style={s.infoRow}><span style={s.lbl}>วันที่</span><span style={s.val}>{selectedDate}</span></div>
+            <div style={s.infoRow}>
+              <span style={s.lbl}>โต๊ะที่ได้รับ</span>
+              <span style={s.val}>{assignedTables.map((t) => <span key={t} style={s.tableChip}>{t}</span>)}</span>
+            </div>
+            <div style={s.infoRow}><span style={s.lbl}>จำนวน</span><span style={s.val}>{guestCount} คน</span></div>
+            <div style={s.infoRow}><span style={s.lbl}>เวลา</span><span style={s.val}>{fmtTime(selectedSlot)} – {fmtTime(selectedSlot + 120)}</span></div>
+            <div style={{ ...s.infoRow, borderBottom: "none" }}><span style={s.lbl}>ระยะเวลา</span><span style={s.val}>2 ชั่วโมง</span></div>
+
+            <div style={s.inputGroup}>
+              <span style={s.inputLabel}>ชื่อผู้จอง *</span>
+              <input style={s.input} placeholder="กรอกชื่อ..." value={guestName} onChange={(e) => setGuestName(e.target.value)} />
+            </div>
+            <div style={s.inputGroup}>
+              <span style={s.inputLabel}>เบอร์โทรศัพท์ *</span>
+              <input style={phoneError ? s.inputErr : s.input} placeholder="0812345678 (หรือ 0 หากไม่มีเบอร์)" value={guestPhone} maxLength={10} type="tel"
+                onChange={(e) => { setGuestPhone(e.target.value); setPhoneError(""); }} />
+              {phoneError && <p style={s.errMsg}>{phoneError}</p>}
+            </div>
+
+            <div style={s.btnRow}>
+              <button style={s.btnS} onClick={resetForm}>← ย้อนกลับ</button>
+              <button style={{ ...s.btnP, opacity: guestName.trim() && guestPhone ? 1 : 0.4 }}
+                onClick={handleConfirm} disabled={!guestName.trim() || !guestPhone}>
+                ยืนยันการจอง
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ── SUCCESS ── */}
+        {step === "success" && (
+          <div style={{ ...s.panel, textAlign: "center" }}>
+            <div style={s.successIcon}>✅</div>
+            <p style={{ ...s.panelTitle, textAlign: "center" }}>จองสำเร็จ!</p>
+            <p style={{ fontSize: 14, color: "#8888aa", marginBottom: 4 }}>
+              {assignedTables.map((t) => <span key={t} style={{ ...s.tableChip, fontSize: 14 }}>{t}</span>)}
+            </p>
+            <p style={{ fontSize: 14, color: "#8888aa", margin: "8px 0 4px" }}>{selectedDate} · {fmtTime(selectedSlot)} – {fmtTime(selectedSlot + 120)}</p>
+            <p style={{ fontSize: 14, color: "#8888aa", marginBottom: 24 }}>{guestCount} คน · 📞 {guestPhone}</p>
+            <div style={s.btnRow}>
+              <button style={s.btnP} onClick={resetForm}>จองเพิ่มเติม</button>
+              <button style={s.btnS} onClick={() => { resetForm(); setViewMode("list"); }}>ดูรายการจอง</button>
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
